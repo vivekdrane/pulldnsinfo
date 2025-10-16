@@ -1,0 +1,138 @@
+/**
+ * Cloudflare DNS extractor (zone-independent / debug mode)
+ * Shows all zones and their DNS records, even if empty
+ */
+
+// ---------- CONFIG ----------
+const CF_API_TOKEN = ''; // <-- Paste your Cloudflare API Token here
+const SHEET_NAME = 'Cloudflare DNS';
+const PAGE_SIZE_ZONES = 50;
+const PAGE_SIZE_DNS = 100;
+// ----------------------------
+
+function onOpen() {
+  SpreadsheetApp.getUi()
+    .createMenu('Cloudflare')
+    .addItem('Refresh DNS Sheet', 'refreshCloudflareDns')
+    .addToUi();
+}
+
+function refreshCloudflareDns() {
+  const token = getCfToken();
+  if (!token) {
+    SpreadsheetApp.getUi().alert('Cloudflare API token not found.');
+    return;
+  }
+
+  const sheet = prepareSheet();
+  const rows = [];
+  const zones = fetchAllZones(token);
+
+  if (!zones || zones.length === 0) {
+    SpreadsheetApp.getUi().alert('No zones returned by Cloudflare API.');
+    Logger.log('Zones: ' + JSON.stringify(zones));
+    return;
+  }
+
+  zones.forEach(zone => {
+    Logger.log('Processing zone: ' + zone.name + ' (' + zone.id + ')');
+    const dnsRecords = fetchAllDnsForZone(token, zone.id);
+
+    if (!dnsRecords || dnsRecords.length === 0) {
+      // If no DNS records, log a placeholder row
+      rows.push([`No DNS records`, '', zone.name, '', '', '', '', '']);
+    } else {
+      dnsRecords.forEach(rec => {
+        const host = rec.name || '';
+        const dnsKey = rec.id || '';
+        const domain = zone.name || '';
+        const type = rec.type || '';
+        const dnsValue = rec.content || '';
+        const finalDest = (rec.data && rec.data.target) ? rec.data.target : (rec.content || '');
+        const proxied = !!rec.proxied;
+        const status = proxied ? 'Proxied' : 'DNS only';
+        const proxyOnOff = proxied ? 'On' : 'Off';
+        rows.push([host, dnsKey, domain, type, dnsValue, finalDest, status, proxyOnOff]);
+      });
+    }
+  });
+
+  Logger.log('Total rows to write: ' + rows.length);
+
+  // Write to sheet in one batch
+  if (rows.length > 0) {
+    sheet.getRange(2, 1, rows.length, rows[0].length).setValues(rows);
+  }
+  SpreadsheetApp.getUi().alert('Cloudflare DNS sheet refreshed. Total rows: ' + rows.length);
+}
+
+/**
+ * Prepare sheet: create if missing, clear, set headers
+ */
+function prepareSheet() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  const headers = ['Hosts','DNS Key','Domain','Type','DNS Value','Final Destination','Status','Proxy On or Off'];
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+  } else {
+    sheet.clear();
+  }
+  sheet.getRange(1,1,1,headers.length).setValues([headers]);
+  sheet.setFrozenRows(1);
+  for (let c=1; c<=headers.length; c++) sheet.autoResizeColumn(c);
+  return sheet;
+}
+
+function getCfToken() {
+  if (CF_API_TOKEN && CF_API_TOKEN.trim().length > 0) return CF_API_TOKEN.trim();
+  const props = PropertiesService.getScriptProperties();
+  const t = props.getProperty('CF_API_TOKEN');
+  return t && t.trim().length ? t.trim() : null;
+}
+
+function fetchAllZones(token) {
+  const zones = [];
+  let page = 1;
+  while (true) {
+    const url = `https://api.cloudflare.com/client/v4/zones?per_page=${PAGE_SIZE_ZONES}&page=${page}`;
+    const resp = cfGet(url, token);
+    if (!resp.success) throw new Error('Failed to fetch zones: ' + JSON.stringify(resp));
+    if (resp.result && resp.result.length) zones.push(...resp.result);
+    const ri = resp.result_info || {};
+    if (ri.page >= ri.total_pages) break;
+    page++;
+  }
+  return zones;
+}
+
+function fetchAllDnsForZone(token, zoneId) {
+  const records = [];
+  let page = 1;
+  while (true) {
+    const url = `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/dns_records?per_page=${PAGE_SIZE_DNS}&page=${page}`;
+    const resp = cfGet(url, token);
+    if (!resp.success) throw new Error('Failed to fetch DNS for zone ' + zoneId);
+    if (resp.result && resp.result.length) records.push(...resp.result);
+    const ri = resp.result_info || {};
+    if (ri.page >= ri.total_pages) break;
+    page++;
+  }
+  return records;
+}
+
+function cfGet(url, token) {
+  const options = {
+    method: 'get',
+    headers: {
+      'Authorization': 'Bearer ' + token,
+      'Content-Type': 'application/json'
+    },
+    muteHttpExceptions: true
+  };
+  const resp = UrlFetchApp.fetch(url, options);
+  const code = resp.getResponseCode();
+  const text = resp.getContentText();
+  if (code < 200 || code >= 300) throw new Error('CF API HTTP ' + code + ': ' + text);
+  return JSON.parse(text);
+}
